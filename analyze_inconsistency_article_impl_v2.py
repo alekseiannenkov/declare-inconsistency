@@ -810,6 +810,108 @@ def _insert_min(trace: List[str], activate: str, target: str, c: DeclareConstrai
         trace.append(target)
     return trace
 
+def _place_event_extreme(trace: List[str], event: Optional[str], principle: str) -> List[str]:
+    if event is None or event in trace:
+        return trace
+    if principle == 'min':
+        trace.insert(0, event)
+    else:
+        trace.append(event)
+    return trace
+
+
+def _apply_constraint_for_redundancy(
+    trace: List[str],
+    c: DeclareConstraint,
+    principle: str,
+) -> List[str]:
+    if c.template == 'Existence':
+        return _place_event_extreme(trace, c.activate, principle)
+
+    if c.is_binary() and is_obligatory(c):
+        if principle == 'min':
+            return _insert_min(trace, c.activate, c.target, c)
+        return _insert_max(trace, c.activate, c.target, c)
+
+    return trace
+
+
+def _seed_trace_for_redundancy(
+    candidate: RedundancyCandidate,
+    principle: str,
+) -> List[str]:
+    inspected = candidate.inspected
+
+    if candidate.candidate_type == 'restrictive_cycle':
+        # Для цикла явно рассматриваем два экстремальных порядка появления a и b.
+        if principle == 'min':
+            return [inspected.target, inspected.activate]
+        return [inspected.activate, inspected.target]
+
+    trace: List[str] = []
+    start = candidate.meta.get('start')
+
+    if start is not None and start != TOP:
+        trace.append(start)
+
+    if inspected.activate is not None and inspected.activate not in trace:
+        trace = _place_event_extreme(trace, inspected.activate, principle)
+
+    return trace
+
+
+def _build_redundancy_trace(
+    candidate: RedundancyCandidate,
+    principle: str,
+) -> List[str]:
+    trace = _seed_trace_for_redundancy(candidate, principle)
+    inspected = candidate.inspected
+
+    if candidate.candidate_type == 'obligatory_path':
+        to_apply = [
+            c for c in candidate.path_constraints
+            if c.template == 'Existence' or is_obligatory(c)
+        ]
+        for c in to_apply:
+            trace = _apply_constraint_for_redundancy(trace, c, principle)
+        return trace
+
+    if candidate.candidate_type == 'restrictive_path':
+        to_apply = [
+            c for c in candidate.path_constraints
+            if c != candidate.tail_constraint and (c.template == 'Existence' or is_obligatory(c))
+        ]
+        for c in to_apply:
+            trace = _apply_constraint_for_redundancy(trace, c, principle)
+
+        # Для restrictive-path целевое событие b пробуем вставить в экстремальную позицию.
+        trace = _place_event_extreme(trace, inspected.target, principle)
+        return trace
+
+    if candidate.candidate_type == 'restrictive_cycle':
+        to_apply = [
+            c for c in candidate.path_constraints
+            if c != inspected and (c.template == 'Existence' or is_obligatory(c))
+        ]
+        for c in to_apply:
+            trace = _apply_constraint_for_redundancy(trace, c, principle)
+        return trace
+
+    return trace
+
+
+def verify_redundancy(
+    candidate: RedundancyCandidate,
+) -> Tuple[bool, List[str], List[str]]:
+    sigma_min = _build_redundancy_trace(candidate, 'min')
+    if not _satisfies_constraint(sigma_min, candidate.inspected):
+        return False, sigma_min, []
+
+    sigma_max = _build_redundancy_trace(candidate, 'max')
+    if not _satisfies_constraint(sigma_max, candidate.inspected):
+        return False, sigma_min, sigma_max
+
+    return True, sigma_min, sigma_max
 
 def verify_mis_III(candidate: Candidate) -> bool:
     p1_edges = candidate.meta['p1_edges']
