@@ -60,6 +60,14 @@ class Candidate:
     constraints: Set[DeclareConstraint]
     meta: Dict[str, Any] = field(default_factory=dict)
 
+@dataclass
+class RedundancyCandidate:
+    inspected: DeclareConstraint
+    candidate_type: str  # obligatory_path | restrictive_path | restrictive_cycle
+    path_vertices: List[str]
+    path_constraints: List[DeclareConstraint]
+    tail_constraint: Optional[DeclareConstraint] = None
+    meta: Dict[str, Any] = field(default_factory=dict)
 
 POSITIONAL_TEMPLATES = {
     'Init', 'End',
@@ -93,6 +101,8 @@ ENTAILMENT_TEMPLATES = {
     'Succession', 'AlternateSuccession',
     'NotCoExistence', 'NotSuccession',
 }
+
+SUPPORTED_REDUNDANCY_TEMPLATES = ENTAILMENT_TEMPLATES | {'Existence'}
 
 RESPONSE_FAMILY = {'Response', 'AlternateResponse', 'ChainResponse'}
 PRECEDENCE_FAMILY = {'Precedence', 'AlternatePrecedence', 'ChainPrecedence'}
@@ -371,6 +381,207 @@ class EntailmentGraph:
             res.update(self.edge_to_constraints.get((path[i], path[i + 1]), []))
         return res
 
+class RedundancyGraph:
+    def __init__(self, constraints: Iterable[DeclareConstraint]):
+        self.constraints = [
+            c for c in constraints
+            if c.template in SUPPORTED_REDUNDANCY_TEMPLATES
+            and (c.template == 'Existence' or c.is_binary())
+        ]
+
+        self.obligatory_graph = nx.DiGraph()
+        self.obligatory_graph.add_node(TOP)
+
+        self.obligatory_edges: Dict[Tuple[str, str], List[DeclareConstraint]] = defaultdict(list)
+        self.restrictive_edges: Dict[Tuple[str, str], List[DeclareConstraint]] = defaultdict(list)
+
+        for c in self.constraints:
+            if c.template == 'Existence' and c.activate is not None:
+                edge = (TOP, c.activate)
+                self.obligatory_graph.add_edge(*edge)
+                self.obligatory_edges[edge].append(c)
+                continue
+
+            if not c.is_binary():
+                continue
+
+            if is_obligatory(c):
+                if c.template in {'CoExistence', 'Succession', 'AlternateSuccession'}:
+                    edges = [(c.activate, c.target), (c.target, c.activate)]
+                else:
+                    edges = [(c.activate, c.target)]
+
+                for edge in edges:
+                    self.obligatory_graph.add_edge(*edge)
+                    self.obligatory_edges[edge].append(c)
+
+            elif is_restrictive(c):
+                if c.template == 'NotCoExistence':
+                    edges = [(c.activate, c.target), (c.target, c.activate)]
+                else:
+                    edges = [(c.activate, c.target)]
+
+                for edge in edges:
+                    self.restrictive_edges[edge].append(c)
+
+    def shortest_obligatory_path(self, start: str, target: str) -> Optional[List[str]]:
+        try:
+            path = nx.shortest_path(self.obligatory_graph, start, target)
+        except (nx.NetworkXNoPath, nx.NodeNotFound):
+            return None
+
+        if len(path) < 2:
+            return None
+        return path
+
+    def obligatory_constraints_on_path(self, path: List[str]) -> List[DeclareConstraint]:
+        constraints: List[DeclareConstraint] = []
+        for i in range(len(path) - 1):
+            constraints.extend(self.obligatory_edges.get((path[i], path[i + 1]), []))
+        return constraints
+
+
+def _redundancy_candidate_pool(
+    constraints: Iterable[DeclareConstraint],
+    inspected: DeclareConstraint,
+) -> List[DeclareConstraint]:
+    return [
+        c for c in constraints
+        if c != inspected
+        and not is_positional(c)
+        and c.template in SUPPORTED_REDUNDANCY_TEMPLATES
+    ]
+
+
+def _dedup_redundancy_candidates(
+    candidates: List[RedundancyCandidate],
+) -> List[RedundancyCandidate]:
+    uniq: Dict[Tuple[str, Tuple[str, ...], Tuple[str, ...], Optional[str]], RedundancyCandidate] = {}
+
+    for cand in candidates:
+        key = (
+            cand.candidate_type,
+            tuple(cand.path_vertices),
+            tuple(sorted(str(c) for c in cand.path_constraints)),
+            str(cand.tail_constraint) if cand.tail_constraint is not None else None,
+        )
+        uniq[key] = cand
+
+    return list(uniq.values())
+
+
+def find_redundancy_candidates_for_constraint(
+    constraints: List[DeclareConstraint],
+    inspected: DeclareConstraint,
+) -> List[RedundancyCandidate]:
+    if is_positional(inspected):
+        return []
+
+    if not inspected.is_binary():
+        return []
+
+    pool = _redundancy_candidate_pool(constraints, inspected)
+    graph = RedundancyGraph(pool)
+    candidates: List[RedundancyCandidate] = []
+
+    starts: List[str] = [TOP]
+    if inspected.activate is not None and inspected.activate != TOP:
+        starts.append(inspected.activate)
+
+    if is_obligatory(inspected):
+        for start in starts:
+            path = graph.shortest_obligatory_path(start, inspected.target)
+            if not path:
+                continue
+
+            path_constraints = graph.obligatory_constraints_on_path(path)
+            if not path_constraints:
+                continue
+
+            candidates.append(
+                RedundancyCandidate(
+                    inspected=inspected,
+                    candidate_type='obligatory_path',
+                    path_vertices=path,
+                    path_constraints=path_constraints,
+                    meta={
+                        'start': start,
+                        'target': inspected.target,
+                    },
+                )
+            )
+
+    elif is_restrictive(inspected):
+        # Случай 1: obligatory-prefix + restrictive-tail, не содержащий inspected edge
+        for start in starts:
+            if start in graph.obligatory_graph:
+                try:
+                    reachable = nx.single_source_shortest_path(graph.obligatory_graph, start)
+                except nx.NodeNotFound:
+                    reachable = {start: [start]}
+            else:
+                reachable = {start: [start]}
+
+            for (u, v), restrictive_constraints in graph.restrictive_edges.items():
+                if v != inspected.target:
+                    continue
+                if u not in reachable:
+                    continue
+
+                prefix_vertices = reachable[u]
+                prefix_constraints = graph.obligatory_constraints_on_path(prefix_vertices)
+
+                for tail in restrictive_constraints:
+                    candidates.append(
+                        RedundancyCandidate(
+                            inspected=inspected,
+                            candidate_type='restrictive_path',
+                            path_vertices=prefix_vertices + [v],
+                            path_constraints=prefix_constraints + [tail],
+                            tail_constraint=tail,
+                            meta={
+                                'start': start,
+                                'tail_from': u,
+                                'target': v,
+                            },
+                        )
+                    )
+
+        # Случай 2: цикл, содержащий inspected edge
+        # Ищем obligatory-path от b назад к a, чтобы получить цикл a -> b -> ... -> a
+        cycle_return_path = graph.shortest_obligatory_path(inspected.target, inspected.activate)
+        if cycle_return_path is not None:
+            cycle_constraints = [inspected] + graph.obligatory_constraints_on_path(cycle_return_path)
+            cycle_vertices = [inspected.activate] + cycle_return_path
+
+            candidates.append(
+                RedundancyCandidate(
+                    inspected=inspected,
+                    candidate_type='restrictive_cycle',
+                    path_vertices=cycle_vertices,
+                    path_constraints=cycle_constraints,
+                    tail_constraint=inspected,
+                    meta={
+                        'cycle_start': inspected.activate,
+                        'inspected_edge': (inspected.activate, inspected.target),
+                    },
+                )
+            )
+
+    return _dedup_redundancy_candidates(candidates)
+
+
+def find_all_redundancy_candidates(
+    constraints: List[DeclareConstraint],
+) -> Dict[DeclareConstraint, List[RedundancyCandidate]]:
+    result: Dict[DeclareConstraint, List[RedundancyCandidate]] = {}
+
+    for c in constraints:
+        candidates = find_redundancy_candidates_for_constraint(constraints, c)
+        if candidates:
+            result[c] = candidates
+
+    return result
 
 def _longest_pred_path_in_condensation(cond: nx.DiGraph, target_scc: int) -> List[int]:
     rev = cond.reverse(copy=False)
@@ -951,9 +1162,9 @@ def main() -> None:
     with open(output_dir / f"{args.log}_table.txt", 'w', encoding='utf-8') as f:
         f.write(table_text)
 
-    print(f"\n📊 Результаты сохранены в {output_dir}/")
+    print(f"\nРезультаты сохранены в {output_dir}/")
     print(table_text)
-    print(f"\n📁 Логи MIS сохранены в {output_dir / 'mis_logs'}")
+    print(f"\nЛоги MIS сохранены в {output_dir / 'mis_logs'}")
 
 
 if __name__ == '__main__':
