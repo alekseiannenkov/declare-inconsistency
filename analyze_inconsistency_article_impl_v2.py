@@ -1100,6 +1100,30 @@ def write_mis_snapshot(mis_list: List[Set[DeclareConstraint]], log_dir: Path, it
                 f.write(f"  - {line}\n")
             f.write("\n")
 
+def write_redundancy_snapshot(results: List[RedundancyCheckResult], log_dir: Path) -> None:
+    log_dir.mkdir(parents=True, exist_ok=True)
+    out = log_dir / "redundant_constraints.txt"
+
+    with out.open('w', encoding='utf-8') as f:
+        f.write(f"Redundant constraints count: {len(results)}\n\n")
+
+        for idx, res in enumerate(results, start=1):
+            f.write(f"Redundant #{idx}: {res.constraint}\n")
+
+            if res.supporting_candidate is not None:
+                f.write(f"  candidate_type: {res.supporting_candidate.candidate_type}\n")
+                f.write(f"  path_vertices: {' -> '.join(res.supporting_candidate.path_vertices)}\n")
+                if res.supporting_candidate.path_constraints:
+                    f.write("  supporting_constraints:\n")
+                    for c in res.supporting_candidate.path_constraints:
+                        f.write(f"    - {c}\n")
+
+            if res.sigma_min:
+                f.write(f"  sigma_min: {res.sigma_min}\n")
+            if res.sigma_max:
+                f.write(f"  sigma_max: {res.sigma_max}\n")
+
+            f.write("\n")
 
 class MISDetector:
     def __init__(self, constraints: List[DeclareConstraint]):
@@ -1216,12 +1240,20 @@ def resolve_inconsistencies_stepwise(
     return remaining, deleted
 
 
-def run_experiment(log_name: str, minerful_output: str, support_factors: List[float], output_dir: Path) -> pd.DataFrame:
-    results = []
+def run_experiment(
+    log_name: str,
+    minerful_output: str,
+    support_factors: List[float],
+    output_dir: Path
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    inconsistency_results = []
+    redundancy_results = []
+
     all_constraints = parse_minerful_output(minerful_output, min_support=0.0)
     logger.info(f"Всего загружено {len(all_constraints)} ограничений для {log_name}")
 
     mis_root = output_dir / "mis_logs"
+    redundancy_root = output_dir / "redundancy_logs"
 
     for support in support_factors:
         filtered = [c for c in all_constraints if c.support >= support]
@@ -1229,17 +1261,23 @@ def run_experiment(log_name: str, minerful_output: str, support_factors: List[fl
             logger.warning(f"Нет ограничений с support >= {support}")
             continue
 
-        start_ns = time.perf_counter_ns()
+        support_tag = str(support).replace('.', '')
+
+        # --- Этап 1: несогласованность ---
+        incons_start_ns = time.perf_counter_ns()
+
         detector = MISDetector(filtered)
         mis_list = detector.find_all_mis()
 
-        support_tag = str(support).replace('.', '')
         mis_log_dir = mis_root / f"{log_name}_s{support_tag}"
-        resolved, deleted = resolve_inconsistencies_stepwise(filtered, mis_log_dir=mis_log_dir)
+        resolved, deleted = resolve_inconsistencies_stepwise(
+            filtered,
+            mis_log_dir=mis_log_dir
+        )
 
-        elapsed_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
+        incons_elapsed_ms = (time.perf_counter_ns() - incons_start_ns) / 1_000_000.0
 
-        results.append({
+        inconsistency_results.append({
             'Dataset': log_name,
             'Support': support,
             'Initial_Constraints': len(filtered),
@@ -1247,13 +1285,45 @@ def run_experiment(log_name: str, minerful_output: str, support_factors: List[fl
             'Deleted_Constraints': len(deleted),
             'Final_Constraints': len(resolved),
             'Information_Loss_Pct': round(len(deleted) / len(filtered) * 100, 2) if filtered else 0.0,
-            'Runtime_ms': round(elapsed_ms, 1),
+            'Runtime_ms': round(incons_elapsed_ms, 1),
         })
 
-    return pd.DataFrame(results)
+        logger.info(
+            f"[Inconsistency] {log_name} support={support:.0%}: "
+            f"constraints={len(filtered)}, MIS={len(mis_list)}, "
+            f"deleted={len(deleted)}, final={len(resolved)}, "
+            f"runtime={incons_elapsed_ms:.1f} ms"
+        )
+
+        # --- Этап 2: избыточность ---
+        red_start_ns = time.perf_counter_ns()
+
+        redundant_found = find_redundant_constraints(resolved)
+
+        red_log_dir = redundancy_root / f"{log_name}_s{support_tag}"
+        write_redundancy_snapshot(redundant_found, red_log_dir)
+
+        red_elapsed_ms = (time.perf_counter_ns() - red_start_ns) / 1_000_000.0
+
+        redundancy_results.append({
+            'Dataset': log_name,
+            'Support': support,
+            'Constraints_After_Consistency': len(resolved),
+            'Redundant_Constraints': len(redundant_found),
+            'Redundancy_Loss_Pct': round(len(redundant_found) / len(resolved) * 100, 2) if resolved else 0.0,
+            'Runtime_ms': round(red_elapsed_ms, 1),
+        })
+
+        logger.info(
+            f"[Redundancy] {log_name} support={support:.0%}: "
+            f"constraints_after_fix={len(resolved)}, redundant={len(redundant_found)}, "
+            f"runtime={red_elapsed_ms:.1f} ms"
+        )
+
+    return pd.DataFrame(inconsistency_results), pd.DataFrame(redundancy_results)
 
 
-def format_results_table(df: pd.DataFrame) -> str:
+def format_inconsistency_table(df: pd.DataFrame) -> str:
     headers = ["Dataset", "Support", "#Constraints", "#MIS", "#Deleted", "Info Loss", "Runtime (ms)"]
     rows = []
 
@@ -1289,10 +1359,45 @@ def format_results_table(df: pd.DataFrame) -> str:
     return "\n".join(lines)
 
 
+def format_redundancy_table(df: pd.DataFrame) -> str:
+    headers = ["Dataset", "Support", "#Constraints(after fix)", "#Redundant", "Redundancy Loss", "Runtime (ms)"]
+    rows = []
+
+    for _, row in df.iterrows():
+        rows.append([
+            str(row['Dataset']),
+            f"{row['Support']:.0%}",
+            str(int(row['Constraints_After_Consistency'])),
+            str(int(row['Redundant_Constraints'])),
+            f"{row['Redundancy_Loss_Pct']:.2f}%",
+            f"{row['Runtime_ms']:.1f}",
+        ])
+
+    widths = [len(h) for h in headers]
+    for r in rows:
+        for i, cell in enumerate(r):
+            widths[i] = max(widths[i], len(cell))
+
+    def fmt_row(cells: List[str]) -> str:
+        return "| " + " | ".join(cell.ljust(widths[i]) for i, cell in enumerate(cells)) + " |"
+
+    sep = "|-" + "-|-".join("-" * w for w in widths) + "-|"
+
+    lines = [
+        "### Результаты анализа избыточности",
+        "",
+        fmt_row(headers),
+        sep,
+    ]
+    for r in rows:
+        lines.append(fmt_row(r))
+    return "\n".join(lines)
+
+
 def main() -> None:
     import argparse
 
-    parser = argparse.ArgumentParser(description='Анализ согласованности декларативных моделей')
+    parser = argparse.ArgumentParser(description='Анализ согласованности и избыточности декларативных моделей')
     parser.add_argument('--log', type=str, required=True, help='Имя датасета')
     parser.add_argument('--input', type=str, required=True, help='Путь к txt-файлу MINERful')
     parser.add_argument('--output', type=str, default='./output/analysis', help='Папка для результатов')
@@ -1302,18 +1407,31 @@ def main() -> None:
     output_dir = Path(args.output)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    results = run_experiment(args.log, args.input, args.supports, output_dir)
-    results.to_csv(output_dir / f"{args.log}_results.csv", index=False)
+    incons_df, red_df = run_experiment(args.log, args.input, args.supports, output_dir)
 
-    table_text = format_results_table(results)
-    with open(output_dir / f"{args.log}_table.md", 'w', encoding='utf-8') as f:
-        f.write(table_text)
-    with open(output_dir / f"{args.log}_table.txt", 'w', encoding='utf-8') as f:
-        f.write(table_text)
+    incons_df.to_csv(output_dir / f"{args.log}_inconsistency_results.csv", index=False)
+    red_df.to_csv(output_dir / f"{args.log}_redundancy_results.csv", index=False)
+
+    incons_table_text = format_inconsistency_table(incons_df)
+    red_table_text = format_redundancy_table(red_df)
+
+    with open(output_dir / f"{args.log}_inconsistency_table.md", 'w', encoding='utf-8') as f:
+        f.write(incons_table_text)
+    with open(output_dir / f"{args.log}_inconsistency_table.txt", 'w', encoding='utf-8') as f:
+        f.write(incons_table_text)
+
+    with open(output_dir / f"{args.log}_redundancy_table.md", 'w', encoding='utf-8') as f:
+        f.write(red_table_text)
+    with open(output_dir / f"{args.log}_redundancy_table.txt", 'w', encoding='utf-8') as f:
+        f.write(red_table_text)
 
     print(f"\nРезультаты сохранены в {output_dir}/")
-    print(table_text)
+    print()
+    print(incons_table_text)
+    print()
+    print(red_table_text)
     print(f"\nЛоги MIS сохранены в {output_dir / 'mis_logs'}")
+    print(f"\nЛоги redundancy сохранены в {output_dir / 'redundancy_logs'}")
 
 
 if __name__ == '__main__':
