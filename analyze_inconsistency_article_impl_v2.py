@@ -69,6 +69,14 @@ class RedundancyCandidate:
     tail_constraint: Optional[DeclareConstraint] = None
     meta: Dict[str, Any] = field(default_factory=dict)
 
+@dataclass
+class RedundancyCheckResult:
+    constraint: DeclareConstraint
+    is_redundant: bool
+    supporting_candidate: Optional[RedundancyCandidate] = None
+    sigma_min: List[str] = field(default_factory=list)
+    sigma_max: List[str] = field(default_factory=list)
+
 POSITIONAL_TEMPLATES = {
     'Init', 'End',
     'ChainResponse', 'ChainPrecedence', 'ChainSuccession',
@@ -912,6 +920,45 @@ def verify_redundancy(
         return False, sigma_min, sigma_max
 
     return True, sigma_min, sigma_max
+
+def check_constraint_redundancy(
+    constraints: List[DeclareConstraint],
+    inspected: DeclareConstraint,
+) -> RedundancyCheckResult:
+    candidates = find_redundancy_candidates_for_constraint(constraints, inspected)
+
+    for cand in candidates:
+        is_redundant, sigma_min, sigma_max = verify_redundancy(cand)
+        if is_redundant:
+            return RedundancyCheckResult(
+                constraint=inspected,
+                is_redundant=True,
+                supporting_candidate=cand,
+                sigma_min=sigma_min,
+                sigma_max=sigma_max,
+            )
+
+    return RedundancyCheckResult(
+        constraint=inspected,
+        is_redundant=False,
+    )
+
+
+def find_redundant_constraints(
+    constraints: List[DeclareConstraint],
+) -> List[RedundancyCheckResult]:
+    results: List[RedundancyCheckResult] = []
+
+    for c in constraints:
+        if is_positional(c):
+            continue
+        if not c.is_binary():
+            continue
+        result = check_constraint_redundancy(constraints, c)
+        if result.is_redundant:
+            results.append(result)
+
+    return results
 
 def verify_mis_III(candidate: Candidate) -> bool:
     p1_edges = candidate.meta['p1_edges']
