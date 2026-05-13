@@ -1,4 +1,4 @@
-python3 analyze_inconsistency_article_impl_v2.py \
+python3 analyze_declare_models.py \
   --log BPI_Challenge_2012 \
   --input ./output/minerful/BPI_Challenge_2012_s075.txt \
   --output ./output/analysis
